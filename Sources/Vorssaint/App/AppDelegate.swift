@@ -756,6 +756,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var anchorScreenFrame: CGRect?
     private var popoverDriftObservers: [NSObjectProtocol] = []
     private var popoverPositioningPanel: NSPanel?
+    /// Coalesces the burst of screen-parameter notifications CoreGraphics
+    /// sends while displays are reconfigured into one repositioning pass.
+    private var screenChangeRepinWork: DispatchWorkItem?
 
     /// How long a captured click still counts as "where the icon is".
     private static let statusClickFreshness: TimeInterval = 0.5
@@ -1004,8 +1007,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popoverDriftObservers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.repinPopoverAfterScreenChange()
+            self?.scheduleRepinPopupAfterScreenChange()
         })
+    }
+
+    /// CoreGraphics emits a burst of screen-parameter notifications for one
+    /// display change. Repositioning inside each one would move the popover
+    /// repeatedly while the layout is still in flux, so coalesce them.
+    private func scheduleRepinPopupAfterScreenChange() {
+        screenChangeRepinWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.screenChangeRepinWork = nil
+            self.repinPopoverAfterScreenChange()
+        }
+        screenChangeRepinWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
     /// A display configuration change, such as switching another display off
@@ -1038,9 +1055,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         anchorScreenFrame = currentScreen.frame
         PanelInteractionState.shared.anchorScreen = currentScreen
         if popoverPositioningPanel != nil {
-            useStablePopoverPositioningViewIfNeeded(window)
+            _ = useStablePopoverPositioningViewIfNeeded(window)
+            if let panel = popoverPositioningPanel, let view = panel.contentView {
+                resyncPopoverFromStablePositioningView(view, panel: panel, window: window)
+            }
         } else {
-            applyPopoverDriftFrame(window)
+            // Held at the anchor through the stable tip view rather than a
+            // bare setFrame: moving the window alone leaves NSPopover's arrow
+            // pointing at the old positioning rect, and AppKit can park the
+            // window off screen after the display arrangement changes.
+            if !useStablePopoverPositioningViewIfNeeded(window) {
+                applyPopoverDriftFrame(window)
+            }
+        }
+    }
+
+    /// Re-shows an already visible popover against its stable tip view so
+    /// AppKit recomputes both the window placement and the arrow direction.
+    private func resyncPopoverFromStablePositioningView(_ view: NSView,
+                                                        panel: NSPanel,
+                                                        window: NSWindow) {
+        guard let anchor = popoverAnchor else { return }
+        popoverIsSwitchingAnchor = true
+        MenuPanelFocus.shared.setSwitchingMetricAnchor(true)
+        popover.animates = false
+        popover.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+        popover.animates = true
+        guard popover.isShown,
+              let popoverWindow = popover.contentViewController?.view.window else {
+            popoverIsSwitchingAnchor = false
+            MenuPanelFocus.shared.setSwitchingMetricAnchor(false)
+            return
+        }
+        if !popoverIsFadingOut {
+            popoverIsClosing = false
+            popoverCloseIsAppRequested = false
+            popoverCloseReason = nil
+        }
+        configurePopoverWindow(popoverWindow)
+        popoverWindow.makeKey()
+        beginPopoverDriftCorrection(window: popoverWindow, anchor: anchor, preserving: panel)
+        installPopoverDismissMonitor()
+        DispatchQueue.main.async { [weak self] in
+            self?.popoverIsSwitchingAnchor = false
+            MenuPanelFocus.shared.setSwitchingMetricAnchor(false)
         }
     }
 
@@ -1154,6 +1212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     private func endPopoverDriftCorrection(preserving positioningPanel: NSPanel? = nil) {
+        screenChangeRepinWork?.cancel()
+        screenChangeRepinWork = nil
         popoverDriftObservers.forEach { NotificationCenter.default.removeObserver($0) }
         popoverDriftObservers.removeAll()
         if popoverPositioningPanel !== positioningPanel {

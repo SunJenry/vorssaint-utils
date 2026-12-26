@@ -14,6 +14,9 @@ enum MenuPanelRecoveryTests {
         var delayedJobs: [() -> Void] = []
         func async(execute work: @escaping () -> Void) { jobs.append(work) }
         func asyncAfter(deadline: DispatchTime, execute work: @escaping () -> Void) { delayedJobs.append(work) }
+        func asyncAfter(deadline: DispatchTime, execute work: DispatchWorkItem) {
+            delayedJobs.append { if !work.isCancelled { work.perform() } }
+        }
         func drain() { while !jobs.isEmpty { jobs.removeFirst()() } }
         func drainDelayed() { let pending = delayedJobs; delayedJobs = []; pending.forEach { $0() } }
     }
@@ -27,7 +30,7 @@ enum MenuPanelRecoveryTests {
         var isStillAttached = true
         var displayID = 1
     }
-    final class NSWindow {
+    class NSWindow {
         static let didMoveNotification = Notification.Name("move")
         static let didResizeNotification = Notification.Name("resize")
         static let didUpdateNotification = Notification.Name("update")
@@ -36,8 +39,30 @@ enum MenuPanelRecoveryTests {
         var windowNumber = 71
         var alphaValue = 1.0
         var ignoresMouseEvents = false
-        var contentView: View? = View()
+        var isOpaque = true
+        var backgroundColor: NSColor?
+        var hasShadow = true
+        var hidesOnDeactivate = false
+        var level = NSWindow.Level.normal
+        var collectionBehavior = NSWindow.CollectionBehavior()
+        var contentView: NSView? {
+            didSet { contentView?.window = self }
+        }
+        var isReleasedWhenClosed = true
         init(_ frame: CGRect) { self.frame = frame }
+        struct Level: Equatable {
+            let rawValue: Int
+            static let normal = Level(rawValue: 0)
+        }
+        struct CollectionBehavior: OptionSet {
+            var rawValue: Int
+            init(rawValue: Int) { self.rawValue = rawValue }
+            static let canJoinAllSpaces = CollectionBehavior(rawValue: 1)
+            static let fullScreenAuxiliary = CollectionBehavior(rawValue: 2)
+            static let stationary = CollectionBehavior(rawValue: 4)
+            static let ignoresCycle = CollectionBehavior(rawValue: 8)
+            mutating func insert(_ other: CollectionBehavior) { rawValue |= other.rawValue }
+        }
         func convertToScreen(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: frame.minX, dy: frame.minY) }
         func frameRect(forContentRect rect: CGRect) -> CGRect {
             CGRect(origin: rect.origin, size: CGSize(width: rect.width, height: rect.height + 28))
@@ -50,8 +75,33 @@ enum MenuPanelRecoveryTests {
         func animator() -> NSWindow { self }
         func makeKey() {}
         func close() {}
+        func orderFrontRegardless() {}
     }
     typealias NSPanel = NSWindow
+    final class NSColor {
+        static let clear = NSColor()
+    }
+    final class NSView {
+        var frame: CGRect
+        var bounds: CGRect
+        var window: NSWindow?
+        init(frame: CGRect) {
+            self.frame = frame
+            bounds = CGRect(origin: .zero, size: frame.size)
+        }
+        func layoutSubtreeIfNeeded() {}
+    }
+    final class OverlayPanel: NSWindow {
+        init(contentRect: CGRect, styleMask: StyleMask, backing: BackingStoreType, defer flag: Bool) {
+            super.init(contentRect)
+        }
+        struct StyleMask: OptionSet {
+            let rawValue: Int
+            static let borderless = StyleMask(rawValue: 1)
+            static let nonactivatingPanel = StyleMask(rawValue: 2)
+        }
+        enum BackingStoreType { case buffered }
+    }
     /// Applies the change at once and holds the completion until the test ends the fade.
     final class NSAnimationContext {
         static var completions: [() -> Void] = []
@@ -92,6 +142,21 @@ enum MenuPanelRecoveryTests {
             showNotifies?()
             guard !fails, let window = button.window else { return }
             contentViewController?.view.window = NSWindow(CGRect(x: window.frame.midX - 166, y: 530, width: 332, height: 500))
+            isShown = true
+        }
+        func show(relativeTo: CGRect, of view: NSView, preferredEdge: NSRectEdge) {
+            attempts += 1
+            measuredScreen = PanelInteractionState.shared.anchorScreen
+            showNotifies?()
+            guard !fails, let anchor = view.window?.frame else { return }
+            // AppKit positions the popover below the positioning rect with its
+            // arrow at that rect, keeping the same popover window alive.
+            let frame = CGRect(x: anchor.midX - 166, y: anchor.minY - 500, width: 332, height: 500)
+            if let window = contentViewController?.view.window {
+                window.frame = frame
+            } else {
+                contentViewController?.view.window = NSWindow(frame)
+            }
             isShown = true
         }
     }
@@ -287,7 +352,6 @@ enum MenuPanelRecoveryTests {
         var presentationLogFlushes: Int { presentationLogs.count }
         func configurePopoverWindow(_ window: NSWindow) {}
         func animatePopoverOpen(_ window: NSWindow) {}
-        @discardableResult func useStablePopoverPositioningViewIfNeeded(_ window: NSWindow) -> Bool { false }
     }
 
     static func event(_ type: NSEvent.EventType = .leftMouseDown, window: Int = 71,
@@ -472,14 +536,39 @@ enum MenuPanelRecoveryTests {
             window.setFrame(CGRect(x: 1500, y: 400, width: 332, height: 500), display: false)
             NSScreen.screens.removeLast()
             NotificationCenter.default.postScreenChange()
+            DispatchQueue.main.drainDelayed()
             expect(host.popoverAnchor?.overridesSoundFrame == true
                    && window.frame.midX == 700 && window.frame.maxY == 1030
                    && screenA.frame.contains(window.frame),
                    "switching another display off holds the open panel at its anchor on its own display")
+            expect(host.popoverPositioningPanel != nil
+                   && host.popoverPositioningPanel?.frame.minX == 699.5
+                   && host.popoverPositioningPanel?.frame.minY == 1030
+                   && host.popover.attempts == 2 && host.popover.isShown,
+                   "the open panel re-shows through its stable tip view after a screen change")
             window.setFrame(CGRect(x: 100, y: 700, width: 332, height: 500), display: false)
             NotificationCenter.default.postScreenChange()
-            expect(window.frame.midX == 700 && window.frame.maxY == 1030,
-                   "later layout changes keep pinning the open panel to its own display")
+            DispatchQueue.main.drainDelayed()
+            expect(window.frame.midX == 700 && window.frame.maxY == 1030
+                   && host.popover.attempts == 3,
+                   "later layout changes keep pinning and re-showing the open panel")
+        }
+        do {
+            let host = setup(present: false)
+            let screenA = NSScreen.screens[0]
+            screenA.displayID = 1
+            screenA.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+            screenA.visibleFrame = CGRect(x: 0, y: 0, width: 1920, height: 1050)
+            host.showPopover(animate: false, activate: false)
+            let before = host.popover.attempts
+            NSScreen.screens[0].frame.origin.x = 100
+            NSScreen.screens[0].visibleFrame.origin.x = 100
+            NotificationCenter.default.postScreenChange()
+            NotificationCenter.default.postScreenChange()
+            NotificationCenter.default.postScreenChange()
+            DispatchQueue.main.drainDelayed()
+            expect(host.popover.attempts == before + 1 && host.popover.isShown,
+                   "a burst of screen-parameter notifications produces one panel re-show")
         }
         do {
             let host = setup(present: false)
@@ -503,7 +592,11 @@ enum MenuPanelRecoveryTests {
             screenA.visibleFrame.origin.x = 0
             NSScreen.screens.removeAll { $0 === screenB }
             NotificationCenter.default.postScreenChange()
+            DispatchQueue.main.drainDelayed()
             expect(window.frame.midX == 700 && window.frame.maxY == 1030
+                   && host.popoverPositioningPanel?.frame.minX == 699.5
+                   && host.popoverAnchor?.tipX == 700
+                   && host.popover.attempts == 2 && host.popover.isShown
                    && PanelInteractionState.shared.anchorScreen === screenA,
                    "the open panel follows its display when the surrounding layout shifts it")
         }

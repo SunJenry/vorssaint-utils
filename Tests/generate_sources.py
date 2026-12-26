@@ -512,15 +512,20 @@ def main():
           + "}\n}\n")
     write("MenuPanelRecovery.swift", "import AppKit\nimport Foundation\n"
           + "extension MenuPanelRecoveryTests {\nfinal class Host: Fixture {\n"
-          + "".join(declaration(panel, prefix).replace("private ", "") for prefix in [
+          + "".join((declaration(panel, prefix, overloads=2)
+                      if prefix == "    private func beginPopoverDriftCorrection("
+                      else declaration(panel, prefix)).replace("private ", "") for prefix in [
               "    private struct PanelAnchor", "    private func statusButtonMidX(",
               "    private func statusScreen(", "    private func positionSettingsWindow(",
               "    private var freshStatusClick:", "    private func captureStatusClick(",
               "    private func correctedPopoverMidX(", "    private func resolvePanelAnchor(",
               "    private func frameStillDescribesMenuBar(", "    private func statusFrameNeedsAnchorOverride(",
               "    private func anchorVisibleFrame(", "    private func applyPopoverDriftFrame(",
-              "    private func beginPopoverDriftCorrection(window: NSWindow, anchor: PanelAnchor) {",
-              "    private func armPopoverDriftCorrection(", "    private func repinPopoverAfterScreenChange(",
+              "    private func useStablePopoverPositioningViewIfNeeded(",
+              "    private func beginPopoverDriftCorrection(",
+              "    private func armPopoverDriftCorrection(", "    private func scheduleRepinPopupAfterScreenChange(",
+              "    private func repinPopoverAfterScreenChange(",
+              "    private func resyncPopoverFromStablePositioningView(",
               "    private func endPopoverDriftCorrection(",
               "    private func showPopover(", "    func popoverWillClose(", "    func popoverDidClose(",
               "    private func finishPopoverClose(",
@@ -540,6 +545,7 @@ def main():
           .replace("func endPanelActivationTracking()", "@discardableResult func endPanelActivationTracking()")
           + "func closePopover(animated: Bool = true, reason: PanelCloseReason) { closePopoverNow(animated: animated, reason: reason, completion: nil) }\n"
           + "var popoverAnchor: PanelAnchor?\nvar lastGoodPanelAnchor: PanelAnchor?\nvar anchorScreenFrame: CGRect?\n"
+          + "var screenChangeRepinWork: DispatchWorkItem?\n"
           + "var panelPresentation: PanelPresentation?\nvar panelPresentationSerial = 0\nvar panelPresentationObservers: [NSObjectProtocol] = []\n"
           + "}\n}\n")
     write("MenuPanelKey.swift", "import Foundation\nimport Carbon.HIToolbox\n"
